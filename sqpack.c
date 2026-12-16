@@ -801,6 +801,15 @@ static void purgeSqliteArea(s_area * area)
         return;
     }
 
+    if((MsgSupportedTypes() & MSGTYPE_SQLITE) == 0)
+    {
+        w_log(LL_ERR,
+              "Area '%s' uses SQLite (.sq3), which is not supported in this build of smapi!",
+              area->areaName ? area->areaName : "");
+        w_log(LL_FUNC, "purgeSqliteArea() end");
+        return;
+    }
+
     oldsize = getSq3BaseSize(area->fileName);
     oldArea = MsgOpenArea((byte *)area->fileName, MSGAREA_NORMAL, (word)MSGTYPE_SQLITE);
 
