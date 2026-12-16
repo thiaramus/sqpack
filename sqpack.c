@@ -50,8 +50,10 @@
 #endif
 
 #include <smapi/msgapi.h>
+#include <smapi/api_sq3.h>
 #include <fidoconf/fidoconf.h>
 #include <fidoconf/common.h>
+#include <huskylib/cvtdate.h>
 #include <huskylib/log.h>
 #include <huskylib/xstr.h>
 
@@ -149,10 +151,10 @@ typedef struct
     unsigned long UserID;          /* Unique UserID */
     unsigned long LastReadMsg;     /* Last read message number */
     unsigned long HighReadMsg;     /* Highest read message number */
-} JAMLREAD;
+} SQPACK_JAMLREAD;
 #define JAMLREAD_SIZE 16
 
-int read_jamlread(int fd, JAMLREAD * plread)
+int read_jamlread(int fd, SQPACK_JAMLREAD * plread)
 {
     unsigned char buf[JAMLREAD_SIZE];
 
@@ -173,7 +175,7 @@ int read_jamlread(int fd, JAMLREAD * plread)
     return 1;
 }
 
-int write_jamlread(int fd, JAMLREAD * plread)
+int write_jamlread(int fd, SQPACK_JAMLREAD * plread)
 {
     unsigned char buf[JAMLREAD_SIZE];
 
@@ -194,7 +196,7 @@ int write_jamlread(int fd, JAMLREAD * plread)
     return 1;
 }
 
-int write_partial_jamlread(int fd, JAMLREAD * plread)
+int write_partial_jamlread(int fd, SQPACK_JAMLREAD * plread)
 {
     unsigned char buf[JAMLREAD_SIZE / 2];
 
@@ -219,7 +221,7 @@ void JamReadLastreadFile(char * fileName, UINT32 ** lastreadp, ULONG * lcountp, 
     struct stat st;
     unsigned long i;
     char * name = NULL;
-    JAMLREAD lread;
+    SQPACK_JAMLREAD lread;
 
     w_log(LL_FUNC, "JamReadLastreadFile() begin");
     xstrscat(&name, fileName, ".jlr", NULL);
@@ -257,7 +259,7 @@ void JamWriteLastreadFile(char * fileName, UINT32 * lastread, ULONG lcount, HARE
     char * name = NULL;
     int fd;
     unsigned long i;
-    JAMLREAD lread;
+    SQPACK_JAMLREAD lread;
 
     w_log(LL_FUNC, "JamWriteLastreadFile() begin");
 
@@ -434,26 +436,44 @@ unsigned long getOffsetInLastread(UINT32 * lastread, ULONG lcount, dword msgnum)
     return (unsigned long)(-1);
 }
 
-static int shouldKeepMsg(const XMSG * xmsg, dword numMsg, const s_area * area, time_t actualTime)
+static int shouldKeepByPolicy(int isLocal,
+                              int isSent,
+                              int isLocked,
+                              int isRead,
+                              dword numMsg,
+                              const s_area * area)
 {
-    struct tm tmTime;
-    time_t ttime;
-    int unsent = ((xmsg->attr & MSGLOCAL) && !(xmsg->attr & MSGSENT)) ||
-                 (xmsg->attr & MSGLOCKED);
-
-    if(unsent)
+    if((isLocal && !isSent) || isLocked)
     {
         return 1;
     }
 
     if(!(((area->max == 0) || ((numMsg - msgProcessed + msgCopied) <= area->max) ||
-          (area->keepUnread && !(xmsg->attr & MSGREAD))) &&
-         !((xmsg->attr & MSGREAD) && area->killRead)))
+          (area->keepUnread && !isRead)) &&
+         !(isRead && area->killRead)))
     {
-        return 0;
+        return -1;
     }
 
-    if(xmsg->attr & MSGLOCAL)
+    return 0;
+}
+
+static int shouldKeepMsg(const XMSG * xmsg, dword numMsg, const s_area * area, time_t actualTime)
+{
+    struct tm tmTime;
+    time_t ttime;
+    int isLocal  = !!(xmsg->attr & MSGLOCAL);
+    int isSent   = !!(xmsg->attr & MSGSENT);
+    int isLocked = !!(xmsg->attr & MSGLOCKED);
+    int isRead   = !!(xmsg->attr & MSGREAD);
+    int decision = shouldKeepByPolicy(isLocal, isSent, isLocked, isRead, numMsg, area);
+
+    if(decision != 0)
+    {
+        return decision > 0;
+    }
+
+    if(isLocal)
     {
         DosDate_to_TmDate((SCOMBO *)&(xmsg->date_written), &tmTime);
     }
@@ -471,6 +491,37 @@ static int shouldKeepMsg(const XMSG * xmsg, dword numMsg, const s_area * area, t
 
     return ((area->purge == 0) || ttime == 0 ||
             (labs(actualTime - ttime) <= (long)(area->purge * 24 * 60 * 60)));
+}
+
+static int shouldKeepJamHdr(const JAMHDR * hdr,
+                            dword numMsg,
+                            const s_area * area,
+                            dword actualJamTime)
+{
+    int isLocal  = !!(hdr->Attribute & JMSG_LOCAL);
+    int isSent   = !!(hdr->Attribute & JMSG_SENT);
+    int isLocked = !!(hdr->Attribute & JMSG_LOCKED);
+    int isRead   = !!(hdr->Attribute & JMSG_READ);
+    int decision = shouldKeepByPolicy(isLocal, isSent, isLocked, isRead, numMsg, area);
+    dword msgTime;
+    unsigned long age;
+
+    if(decision != 0)
+    {
+        return decision > 0;
+    }
+
+    msgTime = isLocal ? hdr->DateWritten : hdr->DateProcessed;
+
+    if(area->purge == 0 || msgTime == 0)
+    {
+        return 1;
+    }
+
+    age = (actualJamTime >= msgTime) ?
+          (unsigned long)(actualJamTime - msgTime) :
+          (unsigned long)(msgTime - actualJamTime);
+    return age <= (unsigned long)area->purge * 86400UL;
 }
 
 /* returns zero if msg was killed, nonzero if it was copied */
@@ -760,9 +811,17 @@ int renameArea(int areaType, char * oldName, char * newName)
 static unsigned long getSq3BaseSize(const char * fileName)
 {
     struct stat sb;
-    size_t cap        = strlen(fileName) + 16;
-    char * path       = (char *)malloc(cap);
+    size_t cap;
+    char * path;
     unsigned long sum = 0;
+
+    if(!fileName)
+    {
+        return 0;
+    }
+
+    cap  = strlen(fileName) + 16;
+    path = (char *)malloc(cap);
 
     if(!path)
     {
@@ -790,7 +849,7 @@ static void purgeSqliteArea(s_area * area)
     HAREA oldArea;
     dword i, curMsgn, numMsg;
     unsigned long oldsize, newsize;
-    time_t actualTime = time(NULL);
+    dword actualJamTime;
 
     w_log(LL_FUNC, "purgeSqliteArea() begin");
 
@@ -810,6 +869,15 @@ static void purgeSqliteArea(s_area * area)
         return;
     }
 
+    if(!area->fileName)
+    {
+        w_log(LL_ERR,
+              "Area '%s' has no fileName!",
+              area->areaName ? area->areaName : "");
+        w_log(LL_FUNC, "purgeSqliteArea() end");
+        return;
+    }
+
     oldsize = getSq3BaseSize(area->fileName);
     oldArea = MsgOpenArea((byte *)area->fileName, MSGAREA_NORMAL, (word)MSGTYPE_SQLITE);
 
@@ -820,31 +888,30 @@ static void purgeSqliteArea(s_area * area)
         return;
     }
 
-    MsgLock(oldArea);
-    numMsg = MsgGetNumMsg(oldArea);
+    if(MsgLock(oldArea) != 0)
+    {
+        w_log(LL_ERR, "Could not lock '%s.sq3'!", area->fileName);
+        MsgCloseArea(oldArea);
+        w_log(LL_FUNC, "purgeSqliteArea() end");
+        return;
+    }
+
+    actualJamTime = (dword)(time(NULL) + gettz());
+    numMsg        = MsgGetNumMsg(oldArea);
 
     for(i = 1, curMsgn = 1; i <= numMsg; i++)
     {
-        HMSG msg = MsgOpenMsg(oldArea, MOPEN_READ, curMsgn);
-        XMSG xmsg;
+        JAMHDR hdr;
 
-        if(!msg)
+        if(Sqlite_GetHdr(oldArea, curMsgn, &hdr) != 0)
         {
-            msgProcessed++;
-            continue;
-        }
-
-        if(MsgReadMsg(msg, &xmsg, 0, 0, NULL, 0, NULL) == (dword)-1L)
-        {
-            MsgCloseMsg(msg);
-            msgProcessed++;
+            w_log(LL_ERR, "Could not read header for msg %lu in '%s.sq3'!",
+                  (unsigned long)curMsgn, area->fileName);
             curMsgn++;
             continue;
         }
 
-        MsgCloseMsg(msg);
-
-        if(shouldKeepMsg(&xmsg, numMsg, area, actualTime))
+        if(shouldKeepJamHdr(&hdr, numMsg, area, actualJamTime))
         {
             msgCopied++;
             msgProcessed++;
@@ -852,8 +919,16 @@ static void purgeSqliteArea(s_area * area)
         }
         else
         {
-            MsgKillMsg(oldArea, curMsgn);
-            msgProcessed++;
+            if(MsgKillMsg(oldArea, curMsgn) != 0)
+            {
+                w_log(LL_ERR, "Could not delete msg %lu in '%s.sq3'!",
+                      (unsigned long)curMsgn, area->fileName);
+                curMsgn++;
+            }
+            else
+            {
+                msgProcessed++;
+            }
         }
     }
 
