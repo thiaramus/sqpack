@@ -769,13 +769,13 @@ static unsigned long getSq3BaseSize(const char * fileName)
         return 0;
     }
 
-    snprintf(path, cap, "%s.sq3", fileName);
+    sprintf(path, "%s.sq3", fileName);
     if(stat(path, &sb) == 0)
     {
         sum += (unsigned long)sb.st_size;
     }
 
-    snprintf(path, cap, "%s.sq3-wal", fileName);
+    sprintf(path, "%s.sq3-wal", fileName);
     if(stat(path, &sb) == 0)
     {
         sum += (unsigned long)sb.st_size;
