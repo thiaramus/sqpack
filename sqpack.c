@@ -434,6 +434,45 @@ unsigned long getOffsetInLastread(UINT32 * lastread, ULONG lcount, dword msgnum)
     return (unsigned long)(-1);
 }
 
+static int shouldKeepMsg(const XMSG * xmsg, dword numMsg, const s_area * area, time_t actualTime)
+{
+    struct tm tmTime;
+    time_t ttime;
+    int unsent = ((xmsg->attr & MSGLOCAL) && !(xmsg->attr & MSGSENT)) ||
+                 (xmsg->attr & MSGLOCKED);
+
+    if(unsent)
+    {
+        return 1;
+    }
+
+    if(!(((area->max == 0) || ((numMsg - msgProcessed + msgCopied) <= area->max) ||
+          (area->keepUnread && !(xmsg->attr & MSGREAD))) &&
+         !((xmsg->attr & MSGREAD) && area->killRead)))
+    {
+        return 0;
+    }
+
+    if(xmsg->attr & MSGLOCAL)
+    {
+        DosDate_to_TmDate((SCOMBO *)&(xmsg->date_written), &tmTime);
+    }
+    else
+    {
+        DosDate_to_TmDate((SCOMBO *)&(xmsg->date_arrived), &tmTime);
+    }
+
+    ttime = mktime(&tmTime);
+
+    if(ttime == 0xfffffffflu)
+    {
+        ttime = 0; /* emx */
+    }
+
+    return ((area->purge == 0) || ttime == 0 ||
+            (labs(actualTime - ttime) <= (long)(area->purge * 24 * 60 * 60)));
+}
+
 /* returns zero if msg was killed, nonzero if it was copied */
 int processMsg(dword msgNum,
                dword numMsg,
@@ -444,11 +483,10 @@ int processMsg(dword msgNum,
 {
     HMSG msg, newMsg;
     XMSG xmsg;
-    struct tm tmTime;
-    time_t ttime, actualTime = time(NULL);
+    time_t actualTime = time(NULL);
     char * text, * ctrlText;
     dword textLen, ctrlLen;
-    int unsent, i, rc = 0;
+    int i, rc = 0;
     unsigned long uid2msgn;
 
     /*    unsigned long offset; */
@@ -467,34 +505,8 @@ int processMsg(dword msgNum,
         return rc;
     }
 
-    unsent = ((xmsg.attr & MSGLOCAL) && !(xmsg.attr & MSGSENT)) || (xmsg.attr & MSGLOCKED);
-
-    if(unsent ||
-       (((area->max == 0) || ((numMsg - msgProcessed + msgCopied) <= area->max) ||
-         (area->keepUnread && !(xmsg.attr & MSGREAD))) &&
-        !((xmsg.attr & MSGREAD) && area->killRead)))
+    if(shouldKeepMsg(&xmsg, numMsg, area, actualTime))
     {
-        /*only max msgs should be in new area*/
-        if(xmsg.attr & MSGLOCAL)
-        {
-            DosDate_to_TmDate((SCOMBO *)&(xmsg.date_written), &tmTime);
-        }
-        else
-        {
-            DosDate_to_TmDate((SCOMBO *)&(xmsg.date_arrived), &tmTime);
-        }
-
-        /*     DosDate_to_TmDate(&(xmsg.attr & MSGLOCAL ? xmsg.date_written :
-           xmsg.date_arrived), &tmTime);*/
-        ttime = mktime(&tmTime);
-
-        if(ttime == 0xfffffffflu)
-        {
-            ttime = 0;                        /* emx */
-        }
-
-        if(unsent || (area->purge == 0) || ttime == 0 ||
-           (labs(actualTime - ttime) <= (long)(area->purge * 24 * 60 * 60)))
         {
             uid2msgn     = MsgUidToMsgn(oldArea, xmsg.replyto, UID_EXACT);
             xmsg.replyto = uid2msgn > shift ? uid2msgn - shift : 0;
@@ -745,16 +757,131 @@ int renameArea(int areaType, char * oldName, char * newName)
     return 0;
 } /* renameArea */
 
+static unsigned long getSq3BaseSize(const char * fileName)
+{
+    struct stat sb;
+    size_t cap        = strlen(fileName) + 16;
+    char * path       = (char *)malloc(cap);
+    unsigned long sum = 0;
+
+    if(!path)
+    {
+        return 0;
+    }
+
+    snprintf(path, cap, "%s.sq3", fileName);
+    if(stat(path, &sb) == 0)
+    {
+        sum += (unsigned long)sb.st_size;
+    }
+
+    snprintf(path, cap, "%s.sq3-wal", fileName);
+    if(stat(path, &sb) == 0)
+    {
+        sum += (unsigned long)sb.st_size;
+    }
+
+    nfree(path);
+    return sum;
+}
+
+static void purgeSqliteArea(s_area * area)
+{
+    HAREA oldArea;
+    dword i, curMsgn, numMsg;
+    unsigned long oldsize, newsize;
+    time_t actualTime = time(NULL);
+
+    w_log(LL_FUNC, "purgeSqliteArea() begin");
+
+    if(area->nopack)
+    {
+        printf("   No purging needed!\n");
+        w_log(LL_FUNC, "purgeSqliteArea() end");
+        return;
+    }
+
+    oldsize = getSq3BaseSize(area->fileName);
+    oldArea = MsgOpenArea((byte *)area->fileName, MSGAREA_NORMAL, (word)MSGTYPE_SQLITE);
+
+    if(!oldArea)
+    {
+        w_log(LL_ERR, "Could not open '%s.sq3'!", area->fileName);
+        w_log(LL_FUNC, "purgeSqliteArea() end");
+        return;
+    }
+
+    MsgLock(oldArea);
+    numMsg = MsgGetNumMsg(oldArea);
+
+    for(i = 1, curMsgn = 1; i <= numMsg; i++)
+    {
+        HMSG msg = MsgOpenMsg(oldArea, MOPEN_READ, curMsgn);
+        XMSG xmsg;
+
+        if(!msg)
+        {
+            msgProcessed++;
+            continue;
+        }
+
+        if(MsgReadMsg(msg, &xmsg, 0, 0, NULL, 0, NULL) == (dword)-1L)
+        {
+            MsgCloseMsg(msg);
+            msgProcessed++;
+            curMsgn++;
+            continue;
+        }
+
+        MsgCloseMsg(msg);
+
+        if(shouldKeepMsg(&xmsg, numMsg, area, actualTime))
+        {
+            msgCopied++;
+            msgProcessed++;
+            curMsgn++;
+        }
+        else
+        {
+            MsgKillMsg(oldArea, curMsgn);
+            msgProcessed++;
+        }
+    }
+
+    MsgUnlock(oldArea);
+
+    if(Sqlite_CompactArea(oldArea) != 0)
+    {
+        w_log(LL_ERR, "Could not compact '%s.sq3'!", area->fileName);
+    }
+
+    MsgCloseArea(oldArea);
+    newsize = getSq3BaseSize(area->fileName);
+    w_log(LL_STAT, "      old  msg:%10lu; new  msg:%10lu", (unsigned long)numMsg, msgCopied);
+    w_log(LL_STAT, "      old size:%10lu; new size:%10lu", oldsize, newsize);
+    totaloldMsg      += numMsg;
+    totalmsgCopied   += msgCopied;
+    totalOldBaseSize += oldsize;
+    totalNewBaseSize += newsize;
+    w_log(LL_FUNC, "purgeSqliteArea() end");
+}
+
 void purgeArea(s_area * area)
 {
     char * oldName = area->fileName;
     char * newName = NULL;
     HAREA oldArea = NULL, newArea = NULL;
     dword i, j, numMsg, hw = 0;
-    int areaType = area->msgbType & (MSGTYPE_JAM | MSGTYPE_SQUISH | MSGTYPE_SDM);
+    int areaType = area->msgbType & (MSGTYPE_JAM | MSGTYPE_SQUISH | MSGTYPE_SDM | MSGTYPE_SQLITE);
     UINT32 * oldLastread, * newLastread = 0;
     UINT32 * removeMap;
     UINT32 rmIndex = 0;
+
+    if(areaType == MSGTYPE_SQLITE)
+    {
+        purgeSqliteArea(area);
+        return;
+    }
 
     w_log(LL_FUNC, "purgeArea() begin");
 
@@ -974,7 +1101,8 @@ void handleArea(s_area * area)
 
     if((area->msgbType & MSGTYPE_SQUISH) == MSGTYPE_SQUISH ||
        (area->msgbType & MSGTYPE_JAM) == MSGTYPE_JAM ||
-       (area->msgbType & MSGTYPE_SDM) == MSGTYPE_SDM)
+       (area->msgbType & MSGTYPE_SDM) == MSGTYPE_SDM ||
+       (area->msgbType & MSGTYPE_SQLITE) == MSGTYPE_SQLITE)
     {
         struct stat sb;
         ULONG baseSize    = 0;
@@ -1022,6 +1150,11 @@ void handleArea(s_area * area)
             baseSize += sb.st_size;
         }
 
+        if((area->msgbType & MSGTYPE_SQLITE) == MSGTYPE_SQLITE)
+        {
+            baseSize += getSq3BaseSize(area->fileName);
+        }
+
         baseSize /= 1024; /* convert to Kbytes */
 
         if(baseSize >= freeSpace && config->minDiskFreeSpace != 0)
@@ -1035,7 +1168,7 @@ void handleArea(s_area * area)
                   "Purge area %s (%s)",
                   area->areaName,
                   area->msgbType &
-                  MSGTYPE_SQUISH ? "squish" : area->msgbType & MSGTYPE_JAM ? "jam" : area->msgbType & MSGTYPE_SDM ? "msg/OPUS" : "unknown type");
+                  MSGTYPE_SQUISH ? "squish" : area->msgbType & MSGTYPE_JAM ? "jam" : area->msgbType & MSGTYPE_SDM ? "msg/OPUS" : area->msgbType & MSGTYPE_SQLITE ? "sqlite" : "unknown type");
             msgCopied    = 0;
             msgProcessed = 0;
             purgeArea(area);
